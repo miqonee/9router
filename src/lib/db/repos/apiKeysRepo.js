@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
-import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
+import { keyAccessFromColumns, keyAccessToColumns, resolveKeyAccessInput } from "@/shared/utils/keyAccess.js";
+import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
 
 function rowToKey(row) {
   if (!row) return null;
@@ -12,9 +13,9 @@ function rowToKey(row) {
     isActive: row.isActive === 1 || row.isActive === true,
     tokenLimit: row.tokenLimit != null ? Number(row.tokenLimit) : 0,
     usedTokens: row.usedTokens != null ? Number(row.usedTokens) : 0,
-    allowedModels: row.allowedModels ? parseJson(row.allowedModels, null) : null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt || null,
+    access: keyAccessFromColumns(row.accessRestricted, row.accessAllow),
   };
 }
 
@@ -30,6 +31,7 @@ export async function getApiKeyById(id) {
   return rowToKey(row);
 }
 
+// Used by the /v1 handlers to read the presented key's access settings.
 export async function getApiKeyByKey(key) {
   if (!key) return null;
   const db = await getAdapter();
@@ -44,9 +46,9 @@ export async function createApiKey(name, machineId, options = {}) {
   const result = generateApiKeyWithMachine(machineId);
   const now = new Date().toISOString();
   const tokenLimit = options.tokenLimit != null ? Math.max(0, Number(options.tokenLimit) || 0) : 0;
-  const allowedModels = Array.isArray(options.allowedModels) && options.allowedModels.length > 0
-    ? options.allowedModels.map((m) => String(m).trim()).filter(Boolean)
-    : null;
+  const checked = resolveKeyAccessInput(options);
+  if (!checked.ok) throw new Error(checked.error);
+  const access = checked.value;
   const apiKey = {
     id: uuidv4(),
     name,
@@ -55,12 +57,13 @@ export async function createApiKey(name, machineId, options = {}) {
     isActive: true,
     tokenLimit,
     usedTokens: 0,
-    allowedModels,
     createdAt: now,
     updatedAt: now,
+    access,
   };
+  const cols = keyAccessToColumns(access);
   db.run(
-    `INSERT INTO apiKeys(id, key, name, machineId, isActive, tokenLimit, usedTokens, allowedModels, createdAt, updatedAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO apiKeys(id, key, name, machineId, isActive, tokenLimit, usedTokens, createdAt, updatedAt, accessRestricted, accessAllow) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       apiKey.id,
       apiKey.key,
@@ -69,9 +72,10 @@ export async function createApiKey(name, machineId, options = {}) {
       1,
       apiKey.tokenLimit,
       0,
-      allowedModels ? stringifyJson(allowedModels) : null,
       apiKey.createdAt,
       apiKey.updatedAt,
+      cols.accessRestricted,
+      cols.accessAllow,
     ]
   );
   return apiKey;
@@ -85,13 +89,16 @@ export async function updateApiKey(id, data) {
     if (!row) return;
     const current = rowToKey(row);
     const merged = { ...current, ...data, updatedAt: new Date().toISOString() };
+    if (data.access !== undefined || data.allowedModels !== undefined) {
+      const checked = resolveKeyAccessInput(data);
+      if (!checked.ok) throw new Error(checked.error);
+      merged.access = checked.value;
+    }
     const tokenLimit = merged.tokenLimit != null ? Math.max(0, Number(merged.tokenLimit) || 0) : 0;
     const usedTokens = merged.usedTokens != null ? Math.max(0, Number(merged.usedTokens) || 0) : 0;
-    const allowedModels = Array.isArray(merged.allowedModels)
-      ? (merged.allowedModels.length > 0 ? merged.allowedModels.map((m) => String(m).trim()).filter(Boolean) : null)
-      : null;
+    const cols = keyAccessToColumns(merged.access || KEY_ACCESS_UNRESTRICTED);
     db.run(
-      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, tokenLimit = ?, usedTokens = ?, allowedModels = ?, updatedAt = ? WHERE id = ?`,
+      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, tokenLimit = ?, usedTokens = ?, updatedAt = ?, accessRestricted = ?, accessAllow = ? WHERE id = ?`,
       [
         merged.key,
         merged.name,
@@ -99,17 +106,13 @@ export async function updateApiKey(id, data) {
         merged.isActive ? 1 : 0,
         tokenLimit,
         usedTokens,
-        allowedModels ? stringifyJson(allowedModels) : null,
         merged.updatedAt,
+        cols.accessRestricted,
+        cols.accessAllow,
         id,
       ]
     );
-    result = {
-      ...merged,
-      tokenLimit,
-      usedTokens,
-      allowedModels,
-    };
+    result = rowToKey(db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]));
   });
   return result;
 }

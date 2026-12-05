@@ -13,10 +13,12 @@ import {
   CLIENT_PING_FAST_MS,
 } from "./endpointConstants";
 import { clientPingUrl, clientPingAny } from "./endpointPing";
+import useSettingsStore from "@/store/settingsStore";
 import EndpointRow from "./components/EndpointRow";
 import StatusAlert from "./components/StatusAlert";
 import Tooltip from "./components/Tooltip";
 import SecurityWarning from "./components/SecurityWarning";
+
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -33,6 +35,7 @@ export default function APIPageClient({ machineId }) {
   const [editKeyName, setEditKeyName] = useState("");
   const [editKeyTokenLimit, setEditKeyTokenLimit] = useState("");
   const [editKeyUsedTokens, setEditKeyUsedTokens] = useState(0);
+  const [resetKeyUsage, setResetKeyUsage] = useState(false);
   const [editKeyModelMode, setEditKeyModelMode] = useState("all");
   const [editKeyAllowedModels, setEditKeyAllowedModels] = useState([]);
   const [editKeyCustomPattern, setEditKeyCustomPattern] = useState("");
@@ -212,16 +215,15 @@ export default function APIPageClient({ machineId }) {
   const loadSettings = async () => {
     setTunnelChecking(true);
     try {
-      const [settingsRes, statusRes] = await Promise.all([
-        fetch("/api/settings"),
+      const [settingsData, statusRes] = await Promise.all([
+        useSettingsStore.getState().fetchSettings(),
         fetch("/api/tunnel/status", { cache: "no-store" })
       ]);
-      if (settingsRes.ok) {
-        const data = await settingsRes.json();
-        setRequireApiKey(data.requireApiKey || false);
-        setRequireLogin(data.requireLogin !== false);
-        setHasPassword(data.hasPassword || false);
-        setTunnelDashboardAccess(data.tunnelDashboardAccess || false);
+      if (settingsData) {
+        setRequireApiKey(settingsData.requireApiKey || false);
+        setRequireLogin(settingsData.requireLogin !== false);
+        setHasPassword(settingsData.hasPassword || false);
+        setTunnelDashboardAccess(settingsData.tunnelDashboardAccess || false);
       }
       if (statusRes.ok) {
         const data = await statusRes.json();
@@ -247,12 +249,8 @@ export default function APIPageClient({ machineId }) {
 
   const handleTunnelDashboardAccess = async (value) => {
     try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tunnelDashboardAccess: value }),
-      });
-      if (res.ok) setTunnelDashboardAccess(value);
+      const updated = await useSettingsStore.getState().patchSettings({ tunnelDashboardAccess: value });
+      if (updated) setTunnelDashboardAccess(value);
     } catch (error) {
       console.log("Error updating tunnelDashboardAccess:", error);
     }
@@ -260,12 +258,8 @@ export default function APIPageClient({ machineId }) {
 
   const handleRequireApiKey = async (value) => {
     try {
-      const res = await fetch("/api/settings", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requireApiKey: value }),
-      });
-      if (res.ok) setRequireApiKey(value);
+      const updated = await useSettingsStore.getState().patchSettings({ requireApiKey: value });
+      if (updated) setRequireApiKey(value);
     } catch (error) {
       console.log("Error updating requireApiKey:", error);
     }
@@ -285,7 +279,7 @@ export default function APIPageClient({ machineId }) {
           const res = await fetch("/api/providers");
           if (!res.ok) return [];
           const data = await res.json();
-          return (data.connections || []).filter((c) => c.isActive !== false);
+          return data.connections || [];
         } catch { return []; }
       };
 
@@ -663,7 +657,10 @@ export default function APIPageClient({ machineId }) {
 
     try {
       const tokenLimit = newKeyTokenLimit ? Math.max(0, parseInt(newKeyTokenLimit, 10) || 0) : 0;
-      const allowedModels = newKeyModelMode === "custom" ? newKeyAllowedModels : null;
+      const access = {
+        restricted: newKeyModelMode === "custom",
+        allow: newKeyModelMode === "custom" ? newKeyAllowedModels : [],
+      };
 
       const res = await fetch("/api/keys", {
         method: "POST",
@@ -671,7 +668,7 @@ export default function APIPageClient({ machineId }) {
         body: JSON.stringify({
           name: newKeyName.trim(),
           tokenLimit,
-          allowedModels,
+          access,
         }),
       });
       const data = await res.json();
@@ -695,8 +692,13 @@ export default function APIPageClient({ machineId }) {
     setEditKeyName(key.name || "");
     setEditKeyTokenLimit(key.tokenLimit ? String(key.tokenLimit) : "");
     setEditKeyUsedTokens(key.usedTokens || 0);
-    setEditKeyModelMode(Array.isArray(key.allowedModels) && key.allowedModels.length > 0 ? "custom" : "all");
-    setEditKeyAllowedModels(Array.isArray(key.allowedModels) ? [...key.allowedModels] : []);
+    setResetKeyUsage(false);
+    const hasRestrictions = (Array.isArray(key.allowedModels) && key.allowedModels.length > 0) || (key.access?.restricted);
+    setEditKeyModelMode(hasRestrictions ? "custom" : "all");
+    const initialModels = Array.isArray(key.allowedModels) && key.allowedModels.length > 0
+      ? [...key.allowedModels]
+      : (Array.isArray(key.access?.allow) ? [...key.access.allow] : []);
+    setEditKeyAllowedModels(initialModels);
     setEditKeyCustomPattern("");
   };
 
@@ -705,7 +707,10 @@ export default function APIPageClient({ machineId }) {
     setSavingEdit(true);
     try {
       const tokenLimit = editKeyTokenLimit ? Math.max(0, parseInt(editKeyTokenLimit, 10) || 0) : 0;
-      const allowedModels = editKeyModelMode === "custom" ? editKeyAllowedModels : null;
+      const access = {
+        restricted: editKeyModelMode === "custom",
+        allow: editKeyModelMode === "custom" ? editKeyAllowedModels : [],
+      };
 
       const res = await fetch(`/api/keys/${editingKey.id}`, {
         method: "PUT",
@@ -713,8 +718,8 @@ export default function APIPageClient({ machineId }) {
         body: JSON.stringify({
           name: editKeyName.trim() || editingKey.name,
           tokenLimit,
-          usedTokens: editKeyUsedTokens,
-          allowedModels,
+          ...(resetKeyUsage ? { usedTokens: 0 } : {}),
+          access,
         }),
       });
       if (res.ok) {
@@ -735,6 +740,7 @@ export default function APIPageClient({ machineId }) {
       onConfirm: async () => {
         setConfirmState(null);
         setEditKeyUsedTokens(0);
+        setResetKeyUsage(true);
       }
     });
   };
@@ -774,6 +780,25 @@ export default function APIPageClient({ machineId }) {
       }
     } catch (error) {
       console.log("Error toggling key:", error);
+    }
+  };
+
+  // Save a key's access (restricted flag + allow list).
+  const handleUpdateKeyAccess = async (id, access) => {
+    try {
+      const res = await fetch(`/api/keys/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ access }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.key) {
+        setKeys(prev => prev.map(k => k.id === id ? { ...k, access: data.key.access } : k));
+      } else {
+        console.log("Error updating key access:", data.error || res.status);
+      }
+    } catch (error) {
+      console.log("Error updating key access:", error);
     }
   };
 
@@ -1105,7 +1130,7 @@ export default function APIPageClient({ machineId }) {
             {keys.map((key) => (
               <div
                 key={key.id}
-                className={`group flex flex-col sm:flex-row sm:items-center justify-between py-3 border-b border-black/[0.03] dark:border-white/[0.03] last:border-b-0 gap-2 ${key.isActive === false ? "opacity-60" : ""}`}
+                className={`group flex items-start justify-between gap-3 py-3 border-b border-black/[0.03] dark:border-white/[0.03] last:border-b-0 ${key.isActive === false ? "opacity-60" : ""}`}
               >
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
@@ -1121,27 +1146,29 @@ export default function APIPageClient({ machineId }) {
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2 mt-1">
-                    <code className="text-xs text-text-muted font-mono">
+                  <div className="flex items-center gap-2 mt-1 min-w-0 flex-wrap">
+                    <code className="text-xs text-text-muted font-mono break-all min-w-0">
                       {visibleKeys.has(key.id) ? key.key : maskKey(key.key)}
                     </code>
-                    <button
-                      onClick={() => toggleKeyVisibility(key.id)}
-                      className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded text-text-muted hover:text-primary transition-all"
-                      title={visibleKeys.has(key.id) ? "Hide key" : "Show key"}
-                    >
-                      <span className="material-symbols-outlined text-[14px]">
-                        {visibleKeys.has(key.id) ? "visibility_off" : "visibility"}
-                      </span>
-                    </button>
-                    <button
-                      onClick={() => copy(key.key, key.id)}
-                      className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded text-text-muted hover:text-primary transition-all"
-                    >
-                      <span className="material-symbols-outlined text-[14px]">
-                        {copied === key.id ? "check" : "content_copy"}
-                      </span>
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() => toggleKeyVisibility(key.id)}
+                        className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded text-text-muted hover:text-primary transition-all"
+                        title={visibleKeys.has(key.id) ? "Hide key" : "Show key"}
+                      >
+                        <span className="material-symbols-outlined text-[14px]">
+                          {visibleKeys.has(key.id) ? "visibility_off" : "visibility"}
+                        </span>
+                      </button>
+                      <button
+                        onClick={() => copy(key.key, key.id)}
+                        className="p-1 hover:bg-black/5 dark:hover:bg-white/5 rounded text-text-muted hover:text-primary transition-all"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">
+                          {copied === key.id ? "check" : "content_copy"}
+                        </span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Token usage and allowed models badges */}
@@ -1162,10 +1189,23 @@ export default function APIPageClient({ machineId }) {
                       <span className="material-symbols-outlined text-[13px] text-text-muted">view_in_ar</span>
                       <span>
                         Models:{" "}
-                        {Array.isArray(key.allowedModels) && key.allowedModels.length > 0 ? (
-                          <span className="text-primary font-medium" title={key.allowedModels.join(", ")}>
-                            {key.allowedModels.length} restricted
-                          </span>
+                        {((Array.isArray(key.allowedModels) && key.allowedModels.length > 0) || (key.access?.restricted && Array.isArray(key.access?.allow) && key.access.allow.length > 0)) ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditModal(key)}
+                            className="text-primary font-medium hover:underline cursor-pointer"
+                            title={(key.allowedModels || key.access?.allow || []).join(", ")}
+                          >
+                            {(key.allowedModels?.length || key.access?.allow?.length)} restricted
+                          </button>
+                        ) : key.access?.restricted ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditModal(key)}
+                            className="text-red-500 font-medium hover:underline cursor-pointer"
+                          >
+                            Blocked (0 allowed)
+                          </button>
                         ) : (
                           <span className="text-text-main">All</span>
                         )}
@@ -1190,7 +1230,7 @@ export default function APIPageClient({ machineId }) {
                     </div>
                   )}
                 </div>
-                <div className="flex items-center gap-1.5 self-end sm:self-center">
+                <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
                   <button
                     onClick={() => handleOpenEditModal(key)}
                     className="p-1.5 hover:bg-primary/10 rounded text-text-muted hover:text-primary transition-all"
@@ -1309,48 +1349,54 @@ export default function APIPageClient({ machineId }) {
                   size="sm"
                   variant="secondary"
                   icon="checklist"
-                  onClick={() => setShowModelSelectForCreate(true)}
+                  onClick={async () => {
+                    await fetchData();
+                    setShowModelSelectForCreate(true);
+                  }}
                   fullWidth
                   className="justify-center h-9 font-medium text-xs rounded-lg shadow-2xs"
                 >
                   Select Models from Catalog
                 </Button>
 
-                <div className="relative flex items-center">
-                  <span className="material-symbols-outlined absolute left-2.5 text-[16px] text-text-muted pointer-events-none">filter_alt</span>
-                  <input
-                    type="text"
-                    placeholder="Add custom pattern or ID (e.g. oc/*, gpt-4o, *claude*)"
-                    value={newKeyCustomPattern}
-                    onChange={(e) => setNewKeyCustomPattern(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && newKeyCustomPattern.trim()) {
-                        e.preventDefault();
-                        const p = newKeyCustomPattern.trim();
-                        if (!newKeyAllowedModels.includes(p)) {
-                          setNewKeyAllowedModels([...newKeyAllowedModels, p]);
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[16px] text-text-muted pointer-events-none">filter_alt</span>
+                      <input
+                        type="text"
+                        placeholder="Add ID, wildcard, exclusion, or regex (e.g. oc/*, gpt-4o, -haiku)"
+                        value={newKeyCustomPattern}
+                        onChange={(e) => setNewKeyCustomPattern(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && newKeyCustomPattern.trim()) {
+                            e.preventDefault();
+                            const p = newKeyCustomPattern.trim();
+                            setNewKeyAllowedModels((prev) => (prev.includes(p) ? prev : [...prev, p]));
+                            setNewKeyCustomPattern("");
+                          }
+                        }}
+                        className="w-full h-9 pl-8 pr-3 text-xs bg-surface border border-border rounded-lg placeholder:text-text-muted/60 focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/40 font-mono"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (newKeyCustomPattern.trim()) {
+                          const p = newKeyCustomPattern.trim();
+                          setNewKeyAllowedModels((prev) => (prev.includes(p) ? prev : [...prev, p]));
+                          setNewKeyCustomPattern("");
                         }
-                        setNewKeyCustomPattern("");
-                      }
-                    }}
-                    className="w-full h-9 pl-8 pr-16 text-xs bg-surface border border-border rounded-lg placeholder:text-text-muted/60 focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/40 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (newKeyCustomPattern.trim()) {
-                        const p = newKeyCustomPattern.trim();
-                        if (!newKeyAllowedModels.includes(p)) {
-                          setNewKeyAllowedModels([...newKeyAllowedModels, p]);
-                        }
-                        setNewKeyCustomPattern("");
-                      }
-                    }}
-                    disabled={!newKeyCustomPattern.trim()}
-                    className="absolute right-1.5 h-6 px-3 text-[11px] font-medium rounded-md bg-primary text-white hover:bg-primary/90 disabled:opacity-30 disabled:pointer-events-none transition-all cursor-pointer shadow-2xs"
-                  >
-                    Add
-                  </button>
+                      }}
+                      disabled={!newKeyCustomPattern.trim()}
+                      className="h-9 px-3.5 text-xs font-medium rounded-lg bg-primary text-white hover:bg-primary/90 disabled:opacity-30 disabled:pointer-events-none transition-all cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
+                    >
+                      Add
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-text-muted mt-1 px-0.5">
+                    Supports exact ID (gpt-4o), wildcard (oc/*, *claude*), exclusion (-haiku, !opus), or RegEx (/^claude/i).
+                  </p>
                 </div>
 
                 <div className="flex items-center justify-between text-xs px-0.5">
@@ -1512,48 +1558,54 @@ export default function APIPageClient({ machineId }) {
                   size="sm"
                   variant="secondary"
                   icon="checklist"
-                  onClick={() => setShowModelSelectForEdit(true)}
+                  onClick={async () => {
+                    await fetchData();
+                    setShowModelSelectForEdit(true);
+                  }}
                   fullWidth
                   className="justify-center h-9 font-medium text-xs rounded-lg shadow-2xs"
                 >
                   Select Models from Catalog
                 </Button>
 
-                <div className="relative flex items-center">
-                  <span className="material-symbols-outlined absolute left-2.5 text-[16px] text-text-muted pointer-events-none">filter_alt</span>
-                  <input
-                    type="text"
-                    placeholder="Add custom pattern or ID (e.g. oc/*, gpt-4o, *claude*)"
-                    value={editKeyCustomPattern}
-                    onChange={(e) => setEditKeyCustomPattern(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && editKeyCustomPattern.trim()) {
-                        e.preventDefault();
-                        const p = editKeyCustomPattern.trim();
-                        if (!editKeyAllowedModels.includes(p)) {
-                          setEditKeyAllowedModels([...editKeyAllowedModels, p]);
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-[16px] text-text-muted pointer-events-none">filter_alt</span>
+                      <input
+                        type="text"
+                        placeholder="Add ID, wildcard, exclusion, or regex (e.g. oc/*, gpt-4o, -haiku)"
+                        value={editKeyCustomPattern}
+                        onChange={(e) => setEditKeyCustomPattern(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && editKeyCustomPattern.trim()) {
+                            e.preventDefault();
+                            const p = editKeyCustomPattern.trim();
+                            setEditKeyAllowedModels((prev) => (prev.includes(p) ? prev : [...prev, p]));
+                            setEditKeyCustomPattern("");
+                          }
+                        }}
+                        className="w-full h-9 pl-8 pr-3 text-xs bg-surface border border-border rounded-lg placeholder:text-text-muted/60 focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/40 font-mono"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (editKeyCustomPattern.trim()) {
+                          const p = editKeyCustomPattern.trim();
+                          setEditKeyAllowedModels((prev) => (prev.includes(p) ? prev : [...prev, p]));
+                          setEditKeyCustomPattern("");
                         }
-                        setEditKeyCustomPattern("");
-                      }
-                    }}
-                    className="w-full h-9 pl-8 pr-16 text-xs bg-surface border border-border rounded-lg placeholder:text-text-muted/60 focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary/40 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (editKeyCustomPattern.trim()) {
-                        const p = editKeyCustomPattern.trim();
-                        if (!editKeyAllowedModels.includes(p)) {
-                          setEditKeyAllowedModels([...editKeyAllowedModels, p]);
-                        }
-                        setEditKeyCustomPattern("");
-                      }
-                    }}
-                    disabled={!editKeyCustomPattern.trim()}
-                    className="absolute right-1.5 h-6 px-3 text-[11px] font-medium rounded-md bg-primary text-white hover:bg-primary/90 disabled:opacity-30 disabled:pointer-events-none transition-all cursor-pointer shadow-2xs"
-                  >
-                    Add
-                  </button>
+                      }}
+                      disabled={!editKeyCustomPattern.trim()}
+                      className="h-9 px-3.5 text-xs font-medium rounded-lg bg-primary text-white hover:bg-primary/90 disabled:opacity-30 disabled:pointer-events-none transition-all cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
+                    >
+                      Add
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-text-muted mt-1 px-0.5">
+                    Supports exact ID (gpt-4o), wildcard (oc/*, *claude*), exclusion (-haiku, !opus), or RegEx (/^claude/i).
+                  </p>
                 </div>
 
                 <div className="flex items-center justify-between text-xs px-0.5">
@@ -1633,13 +1685,21 @@ export default function APIPageClient({ machineId }) {
         addedModelValues={newKeyAllowedModels}
         onSelect={(model) => {
           const val = model?.value || model?.name || model;
-          if (val && !newKeyAllowedModels.includes(val)) {
-            setNewKeyAllowedModels([...newKeyAllowedModels, val]);
+          if (val) {
+            setNewKeyAllowedModels((prev) => (prev.includes(val) ? prev : [...prev, val]));
           }
         }}
         onDeselect={(model) => {
           const val = model?.value || model?.name || model;
-          setNewKeyAllowedModels(newKeyAllowedModels.filter((x) => x !== val));
+          setNewKeyAllowedModels((prev) => prev.filter((x) => x !== val));
+        }}
+        onSelectBatch={(models) => {
+          const vals = models.map((m) => m?.value || m?.name || m).filter(Boolean);
+          setNewKeyAllowedModels((prev) => [...new Set([...prev, ...vals])]);
+        }}
+        onDeselectBatch={(models) => {
+          const vals = new Set(models.map((m) => m?.value || m?.name || m).filter(Boolean));
+          setNewKeyAllowedModels((prev) => prev.filter((x) => !vals.has(x)));
         }}
       />
 
@@ -1654,13 +1714,21 @@ export default function APIPageClient({ machineId }) {
         addedModelValues={editKeyAllowedModels}
         onSelect={(model) => {
           const val = model?.value || model?.name || model;
-          if (val && !editKeyAllowedModels.includes(val)) {
-            setEditKeyAllowedModels([...editKeyAllowedModels, val]);
+          if (val) {
+            setEditKeyAllowedModels((prev) => (prev.includes(val) ? prev : [...prev, val]));
           }
         }}
         onDeselect={(model) => {
           const val = model?.value || model?.name || model;
-          setEditKeyAllowedModels(editKeyAllowedModels.filter((x) => x !== val));
+          setEditKeyAllowedModels((prev) => prev.filter((x) => x !== val));
+        }}
+        onSelectBatch={(models) => {
+          const vals = models.map((m) => m?.value || m?.name || m).filter(Boolean);
+          setEditKeyAllowedModels((prev) => [...new Set([...prev, ...vals])]);
+        }}
+        onDeselectBatch={(models) => {
+          const vals = new Set(models.map((m) => m?.value || m?.name || m).filter(Boolean));
+          setEditKeyAllowedModels((prev) => prev.filter((x) => !vals.has(x)));
         }}
       />
 
@@ -1676,7 +1744,7 @@ export default function APIPageClient({ machineId }) {
               Save this key now!
             </p>
             <p className="text-sm text-yellow-700 dark:text-yellow-300">
-              This is the only time you will see this key. Store it securely.
+              Store this key securely. You can view or copy it later from the API Keys list.
             </p>
           </div>
           <div className="flex gap-2">

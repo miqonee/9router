@@ -3,7 +3,7 @@ import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/con
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
 import { resolveProviderId, FREE_PROVIDERS } from "@/shared/constants/providers.js";
-import { getAntigravityQuotaCache } from "./antigravityQuota.js";
+import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import * as log from "../utils/logger.js";
 
 // Mutex to prevent race conditions during account selection
@@ -31,6 +31,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     ? excludeConnectionIds
     : (excludeConnectionIds ? new Set([excludeConnectionIds]) : new Set());
   const preferredConnectionId = options?.preferredConnectionId || null;
+  const requestedModel = options?.requestedModel || model;
   // Acquire mutex to prevent race conditions
   const currentMutex = selectionMutex;
   let resolveMutex;
@@ -65,6 +66,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
           connectionNoProxy: resolvedProxy.connectionNoProxy,
           connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
           vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+          strictProxy: resolvedProxy.strictProxy === true,
         },
       };
     }
@@ -85,9 +87,12 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     const availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
       if (isModelLockActive(c, model)) return false;
+      const enabled = c.providerSpecificData?.enabledModels;
+      if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       // Antigravity: skip if live quota exhausted for this model
       if (isAntigravity && model && antigravityQuotaCache) {
-        const quota = antigravityQuotaCache.get(c.id)?.[model];
+        const connQuotas = antigravityQuotaCache.get(c.id);
+        const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
         if (quota && quota.remainingPercentage <= 0 && quota.resetAt && new Date(quota.resetAt).getTime() > Date.now()) {
           const account = c.id?.slice(0, 8) || "unknown";
           log.info("AG_QUOTA", `${account} | CACHE_BLOCK ${model} — skip upstream until ${quota.resetAt}`);
@@ -113,7 +118,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
       if (isAntigravity && model && antigravityQuotaCache) {
         connections.forEach((c) => {
-          const resetAt = antigravityQuotaCache.get(c.id)?.[model]?.resetAt;
+          const connQuotas = antigravityQuotaCache.get(c.id);
+          const quota = getAntigravityModelQuota(connQuotas, model) || connQuotas?.[model];
+          const resetAt = quota?.resetAt;
           if (resetAt && new Date(resetAt).getTime() > Date.now()) expiries.push(resetAt);
         });
       }
@@ -213,6 +220,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         connectionNoProxy: resolvedProxy.connectionNoProxy,
         connectionProxyPoolId: resolvedProxy.proxyPoolId || null,
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+        strictProxy: resolvedProxy.strictProxy === true,
       },
       connectionId: connection.id,
       // Include current status for optimization check
@@ -259,7 +267,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
   } else {
-    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel));
+    ({ shouldFallback, cooldownMs, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
   }
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
@@ -339,21 +347,7 @@ export async function clearAccountError(connectionId, currentConnection, model =
 /**
  * Extract API key from request headers
  */
-export function extractApiKey(request) {
-  // Check Authorization header first
-  const authHeader = request.headers.get("Authorization");
-  if (authHeader?.startsWith("Bearer ")) {
-    return authHeader.slice(7).trim();
-  }
-
-  // Check Anthropic x-api-key header
-  const xApiKey = request.headers.get("x-api-key");
-  if (xApiKey) {
-    return xApiKey.trim();
-  }
-
-  return null;
-}
+export { extractClientApiKey as extractApiKey } from "@/shared/utils/clientApiKey.js";
 
 /**
  * Validate API key (optional - for local use can skip)
@@ -364,86 +358,33 @@ export async function isValidApiKey(apiKey) {
 }
 
 /**
- * Check if a requested model is allowed for an API key given its allowedModels configuration.
- * @param {string} requestedModel - Requested model string (e.g. "gpt-4o", "oc/muse-spark-1.2-contributor-free")
- * @param {string[]|null} allowedModels - Array of allowed model patterns (null/empty = all allowed)
- * @returns {boolean}
+ * Quota/pause gate for requests carrying an API key. Independent of
+ * settings.requireApiKey: a KNOWN key is always subject to its own limits
+ * (pause, token quota), while an unknown key passes when keys are not
+ * required (local mode). Model restrictions are enforced separately by
+ * keyAccess.js on the resolved target.
+ * @param {string|null} apiKey
+ * @param {boolean} requireApiKey
+ * @returns {Promise<{error: string, status: number} | null>} null = allowed
  */
-export function isModelAllowedForKey(requestedModel, allowedModels) {
-  if (!allowedModels || !Array.isArray(allowedModels) || allowedModels.length === 0) {
-    return true;
-  }
-  if (!requestedModel || typeof requestedModel !== "string") {
-    return false;
-  }
-
-  const modelLower = requestedModel.trim().toLowerCase();
-  const parts = modelLower.split("/");
-  const modelNameOnly = parts.length > 1 ? parts.slice(1).join("/") : modelLower;
-  const prefix = parts.length > 1 ? parts[0] : "";
-
-  for (const rawPattern of allowedModels) {
-    if (!rawPattern || typeof rawPattern !== "string") continue;
-    const pattern = rawPattern.trim().toLowerCase();
-    if (pattern === "*" || pattern === modelLower || pattern === modelNameOnly) {
-      return true;
-    }
-    const patternParts = pattern.split("/");
-    const patternNameOnly = patternParts.length > 1 ? patternParts.slice(1).join("/") : pattern;
-    if (patternNameOnly === modelLower || patternNameOnly === modelNameOnly) {
-      return true;
-    }
-    // Pattern like "provider/*"
-    if (pattern.endsWith("/*")) {
-      const pfx = pattern.slice(0, -2);
-      if (prefix && prefix === pfx) return true;
-      if (modelLower.startsWith(`${pfx}/`)) return true;
-      if (prefix && resolveProviderId(prefix) === resolveProviderId(pfx)) return true;
-    }
-    // Wildcard pattern like "*gpt-4*"
-    if (pattern.includes("*")) {
-      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-      const regex = new RegExp(`^${escaped}$`, "i");
-      if (regex.test(modelLower) || regex.test(modelNameOnly)) {
-        return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-/**
- * Validate API key against database, active state, token limit, and model restrictions.
- * @param {string} apiKey
- * @param {string|null} requestedModel
- * @returns {Promise<{ valid: boolean, error?: string, status?: number, keyRecord?: object }>}
- */
-export async function validateApiKeyWithRules(apiKey, requestedModel = null) {
+export async function checkApiKeyQuota(apiKey, requireApiKey) {
+  const unauthorized = (error) => ({ error, status: 401 });
   if (!apiKey) {
-    return { valid: false, error: "Missing API key", status: 401 };
+    return requireApiKey ? unauthorized("Missing API key") : null;
   }
   const { getApiKeyByKey } = await import("@/lib/db/repos/apiKeysRepo.js");
   const keyRecord = await getApiKeyByKey(apiKey);
   if (!keyRecord) {
-    return { valid: false, error: "Invalid API key", status: 401 };
+    return requireApiKey ? unauthorized("Invalid API key") : null;
   }
   if (!keyRecord.isActive) {
-    return { valid: false, error: "API key is paused", status: 401 };
+    return unauthorized("API key is paused");
   }
   if (keyRecord.tokenLimit > 0 && keyRecord.usedTokens >= keyRecord.tokenLimit) {
     return {
-      valid: false,
       error: `Token limit exceeded for this API key (${keyRecord.usedTokens.toLocaleString()} / ${keyRecord.tokenLimit.toLocaleString()} tokens used)`,
       status: 429,
     };
   }
-  if (requestedModel && !isModelAllowedForKey(requestedModel, keyRecord.allowedModels)) {
-    return {
-      valid: false,
-      error: `Model '${requestedModel}' is not allowed for this API key`,
-      status: 403,
-    };
-  }
-  return { valid: true, keyRecord };
+  return null;
 }
