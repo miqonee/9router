@@ -1,0 +1,66 @@
+name: Rebuild 9Router 0.5.128 combo
+
+on:
+  push:
+    branches: [ci/publish-0.5.128-combo-account]
+    paths: [.github/workflows/rebuild-combo-account.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dockerhub-9router-0-5-128-combo
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: 5a001984d72b7bf8f42f2329a873e4349579ce01
+      TARGET_IMAGE: docker.io/miqone/9router:0.5.128-combo
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5a001984d72b7bf8f42f2329a873e4349579ce01
+          persist-credentials: false
+      - name: Build the tested revision
+        env:
+          DOCKERHUB_USERNAME: ""
+          DOCKERHUB_TOKEN: ""
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node -p "require('./package.json').version")" = 0.5.128
+          docker build --platform linux/amd64 --build-arg APP_VERSION=0.5.128 \
+            --label "org.opencontainers.image.source=https://github.com/miqonee/9router" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$TARGET_IMAGE" .
+      - name: Check that the image starts
+        env:
+          DOCKERHUB_USERNAME: ""
+          DOCKERHUB_TOKEN: ""
+        run: |
+          set -Eeuo pipefail
+          docker run -d --name smoke -p 127.0.0.1:20128:20128 "$TARGET_IMAGE"
+          trap 'docker logs smoke; docker rm -f smoke >/dev/null' EXIT
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:20128/api/health; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Publish only 0.5.128-combo
+        run: |
+          set -Eeuo pipefail
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::Docker Hub publishing credentials are not configured in this repository."
+            exit 1
+          fi
+          export DOCKER_CONFIG="$RUNNER_TEMP/9router-docker-config"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout docker.io >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          docker push "$TARGET_IMAGE"
+          docker buildx imagetools inspect "$TARGET_IMAGE"
