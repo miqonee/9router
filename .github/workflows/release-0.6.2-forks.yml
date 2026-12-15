@@ -1,0 +1,95 @@
+name: Build and release 9Router forks 0.6.2
+
+on:
+  push:
+    branches: [ci/release-0.6.2-forks]
+    paths: [.github/workflows/release-0.6.2-forks.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 9router-forks-0.6.2
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'miqonee/9router'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: combo
+            revision: f36f7982b3e29c74f6960030fce0d24efda8c9d4
+            old_digest: sha256:3e9fb9d35492495894653581f85e0bd29632574b6ddb13579750c37893108879
+          - variant: quota
+            revision: 2c7797e13b7481fcd99f487defc4db8f62ab20c1
+            old_digest: sha256:eefa6b915103fc532014e238622dc127afac2bdda9cc944658cdbcb23bb4e580
+    env:
+      SOURCE_SHA: ${{ matrix.revision }}
+      OLD_IMAGE: docker.io/miqone/9router@${{ matrix.old_digest }}
+      TARGET_IMAGE: docker.io/miqone/9router:0.6.2-${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - name: Check source and build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node -p 'require("./package.json").version')" = 0.6.2
+          docker build --platform linux/amd64 --build-arg APP_VERSION=0.6.2 \
+            --label "org.opencontainers.image.source=https://github.com/miqonee/9router" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$TARGET_IMAGE" .
+      - name: Smoke fresh and persisted container state
+        run: |
+          set -euo pipefail
+          docker volume create router-smoke-data
+          docker volume create router-upgrade-data
+          trap 'docker logs router-smoke 2>/dev/null || true; docker rm -f router-smoke 2>/dev/null || true; docker volume rm router-smoke-data router-upgrade-data >/dev/null 2>&1 || true' EXIT
+          start_and_probe() {
+            docker run -d --name router-smoke -p 127.0.0.1:20128:20128 -v "$2:/app/data" "$1"
+            for i in {1..45}; do
+              if curl --max-time 3 -fsS http://127.0.0.1:20128/api/health; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          start_and_probe "$TARGET_IMAGE" router-smoke-data
+          docker rm -f router-smoke
+          start_and_probe "$OLD_IMAGE" router-upgrade-data
+          docker rm -f router-smoke
+          start_and_probe "$TARGET_IMAGE" router-upgrade-data
+          docker rm -f router-smoke
+          start_and_probe "$TARGET_IMAGE" router-upgrade-data
+      - name: Publish only the new variant tag
+        id: push
+        if: ${{ true }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN" || { echo "::error::Docker Hub publishing credentials are not configured"; exit 1; }
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-auth"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout docker.io >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          docker push "$TARGET_IMAGE"
+          docker buildx imagetools inspect "$TARGET_IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save the verified image if the registry write fails
+        if: failure() && steps.push.outcome == 'failure'
+        run: |
+          set -o pipefail
+          docker save "$TARGET_IMAGE" | gzip -1 > "$RUNNER_TEMP/9router.tgz"
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.push.outcome == 'failure'
+        with:
+          name: 9router-0.6.2-${{ matrix.variant }}-amd64
+          path: ${{ runner.temp }}/9router.tgz
+          compression-level: 0
+          retention-days: 7
