@@ -1,0 +1,68 @@
+name: Build and verify 9Router Combo 0.6.5
+
+on:
+  push:
+    branches: [ci/build-combo-0.6.5-5316]
+    paths: [.github/workflows/build-combo-0.6.5-5316.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-combo-0.6.5-5316
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'miqonee/9router'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: cd990174a8c47ddd1362659b9f78ee6edbd70679
+      IMAGE: docker.io/miqone/9router:0.6.5-combo
+      OLD_IMAGE: docker.io/miqone/9router@sha256:cc30e7120bc0dfd7ebb9a80180a6de0441baf9cbcc431b271c53f1534b3c2ff0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cd990174a8c47ddd1362659b9f78ee6edbd70679
+          persist-credentials: false
+      - name: Verify source and build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node -p 'require("./package.json").version')" = 0.6.5
+          docker build --platform linux/amd64 --build-arg APP_VERSION=0.6.5 \
+            --label "org.opencontainers.image.source=https://github.com/miqonee/9router" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$IMAGE" .
+      - name: Smoke fresh install and upgrade from Combo 0.6.2
+        run: |
+          set -euo pipefail
+          docker volume create router-smoke-data
+          docker volume create router-upgrade-data
+          trap 'docker logs router-smoke 2>/dev/null || true; docker rm -f router-smoke 2>/dev/null || true; docker volume rm router-smoke-data router-upgrade-data >/dev/null 2>&1 || true' EXIT
+          start_and_probe() {
+            docker run -d --name router-smoke -p 127.0.0.1:20128:20128 -v "$2:/app/data" "$1"
+            for i in {1..45}; do
+              if curl --max-time 3 -fsS http://127.0.0.1:20128/api/health; then return 0; fi
+              sleep 2
+            done
+            return 1
+          }
+          start_and_probe "$IMAGE" router-smoke-data
+          docker rm -f router-smoke
+          start_and_probe "$OLD_IMAGE" router-upgrade-data
+          docker rm -f router-smoke
+          start_and_probe "$IMAGE" router-upgrade-data
+          docker rm -f router-smoke
+          start_and_probe "$IMAGE" router-upgrade-data
+      - name: Save verified image
+        run: |
+          set -o pipefail
+          docker save "$IMAGE" | gzip -1 > "$RUNNER_TEMP/9router-combo.tgz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 9router-0.6.5-combo-amd64
+          path: ${{ runner.temp }}/9router-combo.tgz
+          compression-level: 0
+          retention-days: 7
