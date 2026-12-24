@@ -1,0 +1,75 @@
+name: Build and publish 9Router ChatGPT reasoning test image
+
+on:
+  push:
+    branches: [ci/publish-chatgpt-reasoning-6295]
+    paths: [.github/workflows/publish-chatgpt-reasoning-6295.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-chatgpt-reasoning-6295
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'miqonee/9router'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: b990110dd8c357b8cdecd1c08ac6859c734a8633
+      IMAGE: docker.io/miqone/9router-reasoning
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b990110dd8c357b8cdecd1c08ac6859c734a8633
+          persist-credentials: false
+      - name: Verify source and build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node -p 'require("./package.json").version')" = 0.6.5
+          docker build --platform linux/amd64 --build-arg APP_VERSION=0.6.5 \
+            --label "org.opencontainers.image.source=https://github.com/miqonee/9router" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --tag "$IMAGE:pr6295-b990110" .
+      - name: Smoke-test image and check packaged transport
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint node "$IMAGE:pr6295-b990110" --input-type=module -e 'import { PROVIDERS } from "/app/open-sse/providers/index.js"; if (PROVIDERS.chatgpt.thinkingFormat !== "openai-responses") throw new Error("Missing ChatGPT Responses transport");'
+          docker run -d --name router-smoke -p 127.0.0.1:20128:20128 "$IMAGE:pr6295-b990110"
+          trap 'docker logs router-smoke 2>/dev/null || true; docker rm -f router-smoke 2>/dev/null || true' EXIT
+          for i in {1..45}; do
+            if curl --max-time 3 -fsS http://127.0.0.1:20128/api/health; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Publish verified test image
+        id: push
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN" || { echo "::error::Docker Hub publishing credentials are not configured"; exit 1; }
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-auth"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout docker.io >/dev/null 2>&1 || true; rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          docker push "$IMAGE:pr6295-b990110"
+          docker tag "$IMAGE:pr6295-b990110" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+          docker buildx imagetools inspect "$IMAGE:latest" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save verified image if publishing fails
+        if: failure() && steps.push.outcome == 'failure'
+        run: |
+          set -o pipefail
+          docker save "$IMAGE:pr6295-b990110" | gzip -1 > "$RUNNER_TEMP/9router-reasoning.tgz"
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.push.outcome == 'failure'
+        with:
+          name: 9router-reasoning-amd64
+          path: ${{ runner.temp }}/9router-reasoning.tgz
+          compression-level: 0
+          retention-days: 7
